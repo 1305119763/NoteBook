@@ -426,6 +426,28 @@ watch(
   border-radius: 8px;
 }
 
+.hd-preview :deep(table) {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  margin: 0 0 0.8em;
+  border-top: 1px solid #e5e7eb;
+  border-left: 1px solid #e5e7eb;
+}
+
+.hd-preview :deep(th),
+.hd-preview :deep(td) {
+  border-right: 1px solid #e5e7eb;
+  border-bottom: 1px solid #e5e7eb;
+  padding: 6px 8px;
+  vertical-align: top;
+}
+
+.hd-preview :deep(th) {
+  background: #f3f4f6;
+  text-align: left;
+}
+
 .hd-preview :deep(pre) {
   background: #0f172a;
   color: #e2e8f0;

@@ -328,6 +328,41 @@ fn present_status() -> Result<Option<present::PresentStatus>, String> {
     Ok(present::status())
 }
 
+/// 小工具箱：读取 Markdown/文本文件（UTF-8，最大 5MB）
+#[tauri::command]
+fn read_text_file(path: String) -> Result<String, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+    if !meta.is_file() {
+        return Err("所选路径不是文件".into());
+    }
+    if meta.len() > 5 * 1024 * 1024 {
+        return Err("文件超过 5MB，暂不支持打开".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| "文件不是有效的 UTF-8 文本".to_string())?;
+    Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
+/// 小工具箱：保存 Markdown 文本到文件
+#[tauri::command]
+fn write_text_file(path: String, content: String) -> Result<(), String> {
+    std::fs::write(&path, content).map_err(|e| format!("保存失败：{e}"))
+}
+
+/// 小工具箱：判断历史记录的 MD 文件是否仍存在
+#[tauri::command]
+fn file_exists(path: String) -> bool {
+    std::path::Path::new(&path).is_file()
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 fn menu_item(
     app: &tauri::AppHandle,
@@ -410,12 +445,14 @@ fn install_shell(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
         let _ = app.emit("nb-menu", event.id().as_ref().to_string());
     });
 
+    let tray_show = menu_item(h, "tray-show", "显示主窗口", None)?;
     let tray_settings = menu_item(h, "tray-settings", "设置…", None)?;
     let tray_about = menu_item(h, "tray-about", "关于 NoteBook", None)?;
     let tray_quit = PredefinedMenuItem::quit(h, Some("退出 NoteBook"))?;
     let tray_menu = Menu::with_items(
         h,
         &[
+            &tray_show,
             &tray_settings,
             &tray_about,
             &PredefinedMenuItem::separator(h)?,
@@ -426,7 +463,21 @@ fn install_shell(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
         .menu(&tray_menu)
         .tooltip("NoteBook")
         .on_menu_event(|app, event| {
-            let _ = app.emit("nb-menu", event.id().as_ref().to_string());
+            if event.id().as_ref() == "tray-show" {
+                show_main_window(app);
+            } else {
+                let _ = app.emit("nb-menu", event.id().as_ref().to_string());
+            }
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let tauri::tray::TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
         });
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
@@ -444,6 +495,21 @@ pub fn run() {
             app.manage(DbState(Mutex::new(conn)));
             install_shell(app)?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // 仅主窗口遵循「关闭时最小化」；工具箱等辅助窗口直接关闭
+                if window.label() != "main" {
+                    return;
+                }
+                let behavior = settings::load()
+                    .map(|f| f.settings.close_behavior)
+                    .unwrap_or_else(|_| "minimize".into());
+                if behavior != "quit" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             list_folders,
@@ -486,7 +552,21 @@ pub fn run() {
             save_settings,
             set_folder_color,
             place_folder,
+            read_text_file,
+            write_text_file,
+            file_exists,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // macOS：点击 Dock 图标时恢复被隐藏的主窗口
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {
+                if !has_visible_windows {
+                    show_main_window(app);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, &event);
+        });
 }

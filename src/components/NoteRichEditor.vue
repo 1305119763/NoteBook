@@ -15,6 +15,10 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Video } from "../extensions/Video";
 import { ResizableImage } from "../extensions/resizableImage";
 import { CollabMark, FontSize, HighlightMark, TextColor } from "../extensions/textMarks";
+import { TableCell, TableHeader, TableRow } from "@tiptap/extension-table";
+import { TableMap } from "@tiptap/pm/tables";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { FrozenTable, FrozenTableView } from "../extensions/frozenTable";
 import ColorMenu from "./ColorMenu.vue";
 import { FONT_SIZES } from "../utils/palette";
 import { primeMediaInHtml, rememberMedia } from "../utils/mediaSrc";
@@ -49,6 +53,14 @@ const linkFormTitle = ref("");
 const linkFormHref = ref("");
 const linkFormRange = ref<{ from: number; to: number } | null>(null);
 const linkPopoverStyle = ref({ top: "0px", left: "0px" });
+
+/** 表格插入弹层与冻结行列状态 */
+const tableInsertOpen = ref(false);
+const tableRowsInput = ref(3);
+const tableColsInput = ref(3);
+const tableHeaderInput = ref(true);
+const tableBtnWrapRef = ref<HTMLElement | null>(null);
+let tableDismissHandler: ((e: MouseEvent) => void) | null = null;
 
 const linkFormTitleLabel = computed(() =>
   linkFormMode.value === "view" ? "查看链接" : linkFormRange.value ? "编辑链接" : "插入链接",
@@ -326,6 +338,14 @@ const editor = useEditor({
       },
     }),
     Video,
+    FrozenTable.configure({
+      resizable: true,
+      View: FrozenTableView,
+      allowTableNodeSelection: true,
+    }),
+    TableRow,
+    TableHeader,
+    TableCell,
   ],
   content: props.modelValue?.trim() ? props.modelValue : "<p></p>",
   editable: props.editable,
@@ -442,6 +462,13 @@ onMounted(() => {
     closeLinkForm();
   };
   document.addEventListener("mousedown", linkFormDismissHandler, true);
+  tableDismissHandler = (e: MouseEvent) => {
+    if (!tableInsertOpen.value) return;
+    const t = e.target as Node;
+    if (tableBtnWrapRef.value?.contains(t)) return;
+    tableInsertOpen.value = false;
+  };
+  document.addEventListener("mousedown", tableDismissHandler, true);
 });
 
 onBeforeUnmount(() => {
@@ -453,6 +480,10 @@ onBeforeUnmount(() => {
     linkFormDismissHandler = null;
   }
   clearLinkHoverHideTimer();
+  if (tableDismissHandler) {
+    document.removeEventListener("mousedown", tableDismissHandler, true);
+    tableDismissHandler = null;
+  }
   editor.value?.destroy();
 });
 
@@ -798,6 +829,92 @@ function onLinkHoverEnter() {
 function onLinkHoverLeave() {
   scheduleHideLinkHover();
 }
+
+const tableActive = computed(() => {
+  toolbarTick.value;
+  return !!editor.value?.isActive("table");
+});
+
+function currentTableNode(): ProseMirrorNode | null {
+  const ed = editor.value;
+  if (!ed) return null;
+  const { $from } = ed.state.selection;
+  for (let depth = $from.depth; depth > 0; depth -= 1) {
+    const node = $from.node(depth);
+    if (node.type.name === "table") return node;
+  }
+  return null;
+}
+
+const tableRowCount = computed(() => {
+  toolbarTick.value;
+  return currentTableNode()?.childCount ?? 0;
+});
+
+const tableColCount = computed(() => {
+  toolbarTick.value;
+  const node = currentTableNode();
+  return node ? TableMap.get(node).width : 0;
+});
+
+const tableFrozenRows = computed(() => {
+  toolbarTick.value;
+  return Number(editor.value?.getAttributes("table").frozenRows) || 0;
+});
+
+const tableFrozenCols = computed(() => {
+  toolbarTick.value;
+  return Number(editor.value?.getAttributes("table").frozenCols) || 0;
+});
+
+const frozenRowOptions = computed(() =>
+  Array.from({ length: Math.min(4, Math.max(1, tableRowCount.value)) }, (_, i) => i),
+);
+const frozenColOptions = computed(() =>
+  Array.from({ length: Math.min(4, Math.max(1, tableColCount.value)) }, (_, i) => i),
+);
+
+function toggleTableInsertForm() {
+  if (tbDisabled()) return;
+  tableInsertOpen.value = !tableInsertOpen.value;
+}
+
+function insertTableFromForm() {
+  const ed = editor.value;
+  if (!ed) return;
+  const rows = Math.min(30, Math.max(1, Math.round(tableRowsInput.value) || 3));
+  const cols = Math.min(12, Math.max(1, Math.round(tableColsInput.value) || 3));
+  tableRowsInput.value = rows;
+  tableColsInput.value = cols;
+  ed.chain().focus().insertTable({ rows, cols, withHeaderRow: tableHeaderInput.value }).run();
+  tableInsertOpen.value = false;
+}
+
+function setTableFrozenRows(value: number) {
+  const max = Math.max(0, tableRowCount.value - 1);
+  editor.value
+    ?.chain()
+    .focus()
+    .updateAttributes("table", { frozenRows: Math.min(Math.max(0, value), max) })
+    .run();
+}
+
+function setTableFrozenCols(value: number) {
+  const max = Math.max(0, tableColCount.value - 1);
+  editor.value
+    ?.chain()
+    .focus()
+    .updateAttributes("table", { frozenCols: Math.min(Math.max(0, value), max) })
+    .run();
+}
+
+function onFrozenRowsChange(e: Event) {
+  setTableFrozenRows(Number((e.target as HTMLSelectElement).value) || 0);
+}
+
+function onFrozenColsChange(e: Event) {
+  setTableFrozenCols(Number((e.target as HTMLSelectElement).value) || 0);
+}
 </script>
 
 <template>
@@ -1005,6 +1122,106 @@ function onLinkHoverLeave() {
       >
         视频
       </button>
+      <div ref="tableBtnWrapRef" class="rte-table-btn-wrap">
+        <button
+          type="button"
+          class="rte-tb-btn"
+          :class="{ on: tableActive || tableInsertOpen }"
+          :disabled="tbDisabled()"
+          title="插入自定义表格"
+          @click="toggleTableInsertForm"
+        >
+          表格
+        </button>
+        <div v-if="tableInsertOpen" class="rte-table-pop" role="dialog" aria-label="插入表格" @mousedown.stop>
+          <p class="rte-table-pop-title">插入表格</p>
+          <div class="rte-table-pop-fields">
+            <label>
+              <span>行数</span>
+              <input v-model.number="tableRowsInput" type="number" min="1" max="30" />
+            </label>
+            <label>
+              <span>列数</span>
+              <input v-model.number="tableColsInput" type="number" min="1" max="12" />
+            </label>
+          </div>
+          <label class="rte-table-pop-check">
+            <input v-model="tableHeaderInput" type="checkbox" />
+            <span>首行为表头</span>
+          </label>
+          <button type="button" class="rte-table-pop-ok" @click="insertTableFromForm">插入</button>
+        </div>
+      </div>
+      <template v-if="tableActive">
+        <span class="rte-tb-sep" />
+        <button
+          type="button"
+          class="rte-tb-btn"
+          :disabled="tbDisabled()"
+          title="在下方添加一行"
+          @click="editor?.chain().focus().addRowAfter().run()"
+        >
+          +行
+        </button>
+        <button
+          type="button"
+          class="rte-tb-btn"
+          :disabled="tbDisabled()"
+          title="在右侧添加一列"
+          @click="editor?.chain().focus().addColumnAfter().run()"
+        >
+          +列
+        </button>
+        <button
+          type="button"
+          class="rte-tb-btn"
+          :disabled="tbDisabled()"
+          title="删除当前行"
+          @click="editor?.chain().focus().deleteRow().run()"
+        >
+          −行
+        </button>
+        <button
+          type="button"
+          class="rte-tb-btn"
+          :disabled="tbDisabled()"
+          title="删除当前列"
+          @click="editor?.chain().focus().deleteColumn().run()"
+        >
+          −列
+        </button>
+        <select
+          class="rte-font-size"
+          :disabled="tbDisabled()"
+          title="纵向滚动时固定顶部行"
+          :value="tableFrozenRows"
+          @change="onFrozenRowsChange"
+        >
+          <option v-for="n in frozenRowOptions" :key="'fr' + n" :value="n">
+            {{ n === 0 ? "不固定行" : `固定 ${n} 行` }}
+          </option>
+        </select>
+        <select
+          class="rte-font-size"
+          :disabled="tbDisabled()"
+          title="横向滚动时固定左侧列"
+          :value="tableFrozenCols"
+          @change="onFrozenColsChange"
+        >
+          <option v-for="n in frozenColOptions" :key="'fc' + n" :value="n">
+            {{ n === 0 ? "不固定列" : `固定 ${n} 列` }}
+          </option>
+        </select>
+        <button
+          type="button"
+          class="rte-tb-btn rte-tb-btn--danger"
+          :disabled="tbDisabled()"
+          title="删除整个表格"
+          @click="editor?.chain().focus().deleteTable().run()"
+        >
+          删表格
+        </button>
+      </template>
       <span class="rte-tb-sep" />
       <button
         type="button"
@@ -1237,6 +1454,90 @@ function onLinkHoverLeave() {
 
 .rte-link-btn-wrap {
   display: inline-flex;
+}
+
+.rte-table-btn-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.rte-table-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  width: 220px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--surface, #fff);
+  border: 1px solid var(--line, #e5e7eb);
+  box-shadow: 0 8px 30px rgba(15, 23, 42, 0.14);
+}
+
+.rte-table-pop-title {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text, #111827);
+}
+
+.rte-table-pop-fields {
+  display: flex;
+  gap: 8px;
+}
+
+.rte-table-pop-fields label {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted, #6b7280);
+}
+
+.rte-table-pop-fields input {
+  border: 1px solid var(--line, #e5e7eb);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 13px;
+  background: var(--field, #fff);
+  color: var(--text, #111827);
+}
+
+.rte-table-pop-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0;
+  font-size: 12px;
+  color: var(--text, #374151);
+  cursor: pointer;
+}
+
+.rte-table-pop-check input {
+  accent-color: var(--accent, #2563eb);
+}
+
+.rte-table-pop-ok {
+  width: 100%;
+  border: none;
+  border-radius: 8px;
+  padding: 7px 0;
+  background: var(--accent, #2563eb);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rte-tb-btn--danger {
+  color: #b91c1c;
+}
+
+.rte-tb-btn--danger:hover:not(:disabled) {
+  background: rgba(185, 28, 28, 0.1);
+  color: #b91c1c;
 }
 
 .rte-link-popover {
@@ -1517,20 +1818,96 @@ function onLinkHoverLeave() {
   margin: 0 0 0.6em;
 }
 
-:deep(.note-editor-prosemirror table) {
-  border-collapse: collapse;
-  width: 100%;
+:deep(.note-editor-prosemirror .tableWrapper) {
+  overflow-x: auto;
   margin: 0 0 0.8em;
+}
+
+:deep(.note-editor-prosemirror .tableWrapper--frozen-rows) {
+  overflow-y: auto;
+  border: 1px solid var(--line, #e5e7eb);
+  border-radius: 6px;
+}
+
+:deep(.note-editor-prosemirror table) {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  margin: 0;
+  border-top: 1px solid var(--line, #e5e7eb);
+  border-left: 1px solid var(--line, #e5e7eb);
+}
+
+:deep(.note-editor-prosemirror .tableWrapper--frozen-rows table) {
+  border-top: none;
+  border-left: none;
 }
 
 :deep(.note-editor-prosemirror th),
 :deep(.note-editor-prosemirror td) {
-  border: 1px solid var(--line, #e5e7eb);
+  border-right: 1px solid var(--line, #e5e7eb);
+  border-bottom: 1px solid var(--line, #e5e7eb);
   padding: 6px 8px;
+  position: relative;
+  vertical-align: top;
+  min-width: 48px;
 }
 
 :deep(.note-editor-prosemirror th) {
   background: var(--chip, #f3f4f6);
+  text-align: left;
+  font-weight: 600;
+}
+
+:deep(.note-editor-prosemirror td.nb-frozen-cell) {
+  background: var(--surface, #fff);
+}
+
+:deep(.note-editor-prosemirror th.nb-frozen-cell) {
+  background: var(--chip, #f3f4f6);
+}
+
+:deep(.note-editor-prosemirror .nb-frozen-edge-x) {
+  box-shadow: 2px 0 0 rgba(100, 116, 139, 0.35);
+}
+
+:deep(.note-editor-prosemirror .nb-frozen-edge-y) {
+  box-shadow: 0 2px 0 rgba(100, 116, 139, 0.35);
+}
+
+:deep(.note-editor-prosemirror .nb-frozen-edge-x.nb-frozen-edge-y) {
+  box-shadow:
+    2px 0 0 rgba(100, 116, 139, 0.35),
+    0 2px 0 rgba(100, 116, 139, 0.35);
+}
+
+:deep(.note-editor-prosemirror .selectedCell::after) {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(37, 99, 235, 0.12);
+  pointer-events: none;
+  z-index: 2;
+}
+
+:deep(.note-editor-prosemirror .column-resize-handle) {
+  position: absolute;
+  right: -2px;
+  top: 0;
+  bottom: -2px;
+  width: 4px;
+  background: var(--accent, #2563eb);
+  pointer-events: none;
+  z-index: 3;
+}
+
+:deep(.note-editor-prosemirror.resize-cursor) {
+  cursor: col-resize;
+}
+
+:deep(.note-editor-prosemirror td > p),
+:deep(.note-editor-prosemirror th > p) {
+  margin: 0;
 }
 
 :deep(.note-editor-prosemirror h1) {

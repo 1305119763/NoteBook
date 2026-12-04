@@ -803,6 +803,18 @@ const VIEWER_HTML: &str = r##"<!DOCTYPE html>
   .body code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
   .body mark { color: inherit; }
   .body a { color: #2563eb; }
+  .body .nb-table-wrap { overflow-x: auto; margin: 0 0 .8em; }
+  .body .nb-table-wrap.nb-frozen-rows { overflow-y: auto; max-height: 340px; border: 1px solid #e5e7eb; border-radius: 8px; }
+  .body table { border-collapse: separate; border-spacing: 0; width: 100%; margin: 0; border-top: 1px solid #e5e7eb; border-left: 1px solid #e5e7eb; }
+  .body .nb-frozen-rows table { border-top: none; border-left: none; }
+  .body th, .body td { border-right: 1px solid #e5e7eb; border-bottom: 1px solid #e5e7eb; padding: 6px 10px; position: relative; vertical-align: top; min-width: 48px; }
+  .body th { background: #f3f4f6; text-align: left; font-weight: 600; }
+  .body td.nb-frozen-cell { background: #fff; }
+  .body th.nb-frozen-cell { background: #f3f4f6; }
+  .body .nb-frozen-edge-x { box-shadow: 2px 0 0 rgba(100,116,139,.35); }
+  .body .nb-frozen-edge-y { box-shadow: 0 2px 0 rgba(100,116,139,.35); }
+  .body .nb-frozen-edge-x.nb-frozen-edge-y { box-shadow: 2px 0 0 rgba(100,116,139,.35), 0 2px 0 rgba(100,116,139,.35); }
+  .body td > p, .body th > p { margin: 0; }
   footer { text-align: center; color: #94a3b8; font-size: 12px; margin-top: 18px; }
 </style>
 </head>
@@ -915,6 +927,103 @@ function wrapInserted(text) {
     sel.addRange(after);
   } catch (e) {}
 }
+function nbGridCells(table) {
+  const occupied = [];
+  const out = [];
+  Array.from(table.rows).forEach((tr, r) => {
+    occupied[r] = occupied[r] || [];
+    let c = 0;
+    for (const cell of Array.from(tr.cells)) {
+      while (occupied[r][c]) c += 1;
+      const colspan = Math.max(1, cell.colSpan || 1);
+      const rowspan = Math.max(1, cell.rowSpan || 1);
+      for (let i = 0; i < rowspan; i += 1) {
+        occupied[r + i] = occupied[r + i] || [];
+        for (let j = 0; j < colspan; j += 1) occupied[r + i][c + j] = true;
+      }
+      out.push({ el: cell, row: r, col: c, colspan, rowspan });
+      c += colspan;
+    }
+  });
+  return out;
+}
+function applyFrozenTables() {
+  body.querySelectorAll("table").forEach((table) => {
+    let wrap = table.parentElement;
+    if (!wrap || !wrap.classList.contains("nb-table-wrap")) {
+      wrap = document.createElement("div");
+      wrap.className = "nb-table-wrap";
+      table.parentNode.insertBefore(wrap, table);
+      wrap.appendChild(table);
+    }
+    const cells = nbGridCells(table);
+    for (const cell of cells) {
+      cell.el.style.position = "";
+      cell.el.style.left = "";
+      cell.el.style.top = "";
+      cell.el.style.zIndex = "";
+      cell.el.classList.remove("nb-frozen-cell", "nb-frozen-edge-x", "nb-frozen-edge-y");
+    }
+    const rowCount = table.rows.length;
+    const colCount = cells.reduce((m, c) => Math.max(m, c.col + c.colspan), 0);
+    const r = Math.max(0, Math.min(Number(table.getAttribute("data-frozen-rows")) || 0, Math.max(0, rowCount - 1)));
+    const k = Math.max(0, Math.min(Number(table.getAttribute("data-frozen-cols")) || 0, Math.max(0, colCount - 1)));
+    wrap.classList.toggle("nb-frozen-rows", r > 0);
+    if (r <= 0 && k <= 0) return;
+    const widths = new Array(colCount).fill(0);
+    Array.from(table.querySelectorAll("colgroup col")).forEach((col, i) => {
+      if (i < colCount) widths[i] = col.getBoundingClientRect().width;
+    });
+    if (widths.some((w) => w <= 0)) {
+      for (let c = 0; c < colCount; c += 1) {
+        if (widths[c] > 0) continue;
+        const single = cells.find((cell) => cell.col === c && cell.colspan === 1);
+        if (single) widths[c] = single.el.getBoundingClientRect().width;
+      }
+    }
+    const fallback = table.getBoundingClientRect().width / Math.max(1, colCount);
+    const colLeft = [0];
+    for (let c = 1; c < colCount; c += 1) colLeft[c] = colLeft[c - 1] + (widths[c - 1] > 0 ? widths[c - 1] : fallback);
+    const rowTop = [0];
+    for (let i = 1; i < rowCount; i += 1) rowTop[i] = rowTop[i - 1] + table.rows[i - 1].getBoundingClientRect().height;
+    for (const cell of cells) {
+      const fr = cell.row < r;
+      const fc = cell.col < k;
+      if (!fr && !fc) continue;
+      cell.el.classList.add("nb-frozen-cell");
+      cell.el.style.position = "sticky";
+      if (fc) cell.el.style.left = colLeft[cell.col] + "px";
+      if (fr) cell.el.style.top = rowTop[cell.row] + "px";
+      cell.el.style.zIndex = fr && fc ? "4" : "3";
+      if (fc && cell.col + cell.colspan === k) cell.el.classList.add("nb-frozen-edge-x");
+      if (fr && cell.row + cell.rowspan === r) cell.el.classList.add("nb-frozen-edge-y");
+    }
+  });
+}
+let frozenRaf = 0;
+function scheduleFrozen() {
+  if (frozenRaf) return;
+  frozenRaf = requestAnimationFrame(() => { frozenRaf = 0; applyFrozenTables(); });
+}
+window.addEventListener("resize", scheduleFrozen);
+function exportHtml() {
+  const clone = body.cloneNode(true);
+  clone.querySelectorAll("div.nb-table-wrap").forEach((w) => {
+    const t = w.querySelector("table");
+    if (t) w.parentNode.insertBefore(t, w);
+    w.parentNode.removeChild(w);
+  });
+  clone.querySelectorAll("td, th").forEach((c) => {
+    c.style.position = "";
+    c.style.left = "";
+    c.style.top = "";
+    c.style.zIndex = "";
+    c.classList.remove("nb-frozen-cell", "nb-frozen-edge-x", "nb-frozen-edge-y");
+    if (!c.getAttribute("class")) c.removeAttribute("class");
+    if (!c.getAttribute("style")) c.removeAttribute("style");
+  });
+  return clone.innerHTML;
+}
 let pushTimer = 0;
 function schedulePush() {
   if (role !== "edit" || applying) return;
@@ -924,7 +1033,7 @@ function schedulePush() {
       await fetch("/api/edit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ html: body.innerHTML })
+        body: JSON.stringify({ html: exportHtml() })
       });
     } catch (e) {}
   }, 280);
@@ -957,6 +1066,7 @@ body.addEventListener("compositionend", (e) => {
   wrapInserted(e.data || "");
   schedulePush();
 });
+body.addEventListener("input", scheduleFrozen);
 document.getElementById("fore").addEventListener("input", (e) => {
   body.focus();
   document.execCommand("styleWithCSS", false, "true");
@@ -1010,6 +1120,7 @@ async function tick() {
       const offset = caretOffset(body);
       applying = true;
       body.innerHTML = data.html || "<p></p>";
+      applyFrozenTables();
       applying = false;
       if (role === "edit") restoreCaret(body, offset);
     }
@@ -1019,6 +1130,7 @@ async function tick() {
         /* 自己刚提交的版本，不重绘正文 */
       } else if (data.rev === rev && body.innerHTML === "") {
         body.innerHTML = data.html || "<p></p>";
+        applyFrozenTables();
       }
     }
     rev = data.rev;
