@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# Rust / Tauri 构建产物（可达十余 GB，可随时 cargo clean 后重编）
+src-tauri/target
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
@@ -23,4 +26,6 @@ dist-ssr
 *.sln
 *.sw?
 
+# 临时 Python 虚拟环境（本项目不需要）
+.venv-tmp/
 .venv-tmp/*

@@ -211,21 +211,21 @@ fn export_tbook(state: State<DbState>, path: String) -> Result<(), String> {
 #[tauri::command]
 fn import_tbook(state: State<DbState>, path: String) -> Result<(), String> {
     use std::path::Path;
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let tbook_path = Path::new(&path);
+    let bytes = std::fs::read(tbook_path).map_err(|e| format!("无法读取 tbook 文件：{e}"))?;
     let mut plan = db::plan_import(&bytes)?;
-    let sidecar = media::read_sidecar_media(Path::new(&path))?;
+    let sidecar = media::read_sidecar_media(tbook_path).map_err(|e| {
+        format!("读取旁路媒体目录失败：{e}")
+    })?;
     for (key, file) in sidecar {
         plan.media.entry(key).or_insert(file);
     }
-    let missing: Vec<&String> = plan
-        .media_keys
-        .iter()
-        .filter(|key| !plan.media.contains_key(*key) && !media::media_file_exists(key))
-        .collect();
+    let missing = media::fill_missing_media_keys(&plan.media_keys, &mut plan.media);
     if !missing.is_empty() {
-        let names = missing.iter().map(|k| k.as_str()).collect::<Vec<_>>().join("、");
+        let names = missing.join("、");
+        let tried = media::describe_sidecar_candidates(tbook_path);
         return Err(format!(
-            "导入包缺少这些图片或视频，已取消导入，当前笔记未改动：{names}"
+            "导入包缺少这些图片或视频，已取消导入，当前笔记未改动：{names}。已尝试旁路目录（{tried}）。请确认 .tbook 与同名的 .media 文件夹在同一目录后再导入"
         ));
     }
     {

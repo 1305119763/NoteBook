@@ -157,29 +157,159 @@ pub fn read_export_media(keys: &[String]) -> Result<Vec<(String, Vec<u8>)>, Stri
     Ok(files)
 }
 
+fn file_name_string(path: &Path) -> Option<String> {
+    let raw = path.file_name()?.to_string_lossy();
+    let name = raw.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// 去掉零宽字符等，便于 Mac→Windows 传文件后比对中文名。
+fn scrub_file_label(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_control()
+                && *c != '\u{feff}'
+                && *c != '\u{200b}'
+                && *c != '\u{200c}'
+                && *c != '\u{200d}'
+                && *c != '\u{2060}'
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn labels_match(a: &str, b: &str) -> bool {
+    if a == b || a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let sa = scrub_file_label(a);
+    let sb = scrub_file_label(b);
+    sa == sb || sa.eq_ignore_ascii_case(&sb)
+}
+
+fn read_media_files_from_dir(dir: &Path, out: &mut HashMap<String, Vec<u8>>) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    // 清单里的名字优先读一遍，避免漏文件
+    let manifest_path = dir.join("media_manifest.json");
+    if manifest_path.is_file() {
+        if let Ok(text) = fs::read_to_string(&manifest_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(files) = v.get("files").and_then(|x| x.as_array()) {
+                    for item in files {
+                        let Some(name) = item.as_str() else { continue };
+                        if !safe_media_name(name) || out.contains_key(name) {
+                            continue;
+                        }
+                        let path = dir.join(name);
+                        if path.is_file() {
+                            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+                            out.insert(name.to_string(), bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = file_name_string(&path) else {
+            continue;
+        };
+        if name == "media_manifest.json" || name.starts_with('.') {
+            continue;
+        }
+        if !safe_media_name(&name) {
+            continue;
+        }
+        if out.contains_key(&name) {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        out.insert(name, bytes);
+    }
+    Ok(())
+}
+
 pub fn read_sidecar_media(tbook_path: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     let mut out = HashMap::new();
     for dir in import_media_dir_candidates(tbook_path) {
-        if !dir.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !safe_media_name(name) {
-                continue;
-            }
-            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-            out.entry(name.to_string()).or_insert(bytes);
-        }
+        read_media_files_from_dir(&dir, &mut out)?;
     }
     Ok(out)
+}
+
+fn find_media_alias(needed: &str, available: &[String]) -> Option<String> {
+    if let Some(hit) = available.iter().find(|k| *k == needed) {
+        return Some(hit.clone());
+    }
+    if let Some(hit) = available.iter().find(|k| k.eq_ignore_ascii_case(needed)) {
+        return Some(hit.clone());
+    }
+    let (stem, ext) = split_stem_ext(needed);
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    let stem_prefix = format!("{stem}_");
+    // 需要 uuid.png，旁路目录里是 uuid_20251027_120000.png
+    if let Some(hit) = available.iter().find(|k| {
+        let (ks, ke) = split_stem_ext(k);
+        ke.eq_ignore_ascii_case(&ext) && (ks == stem || ks.starts_with(&stem_prefix))
+    }) {
+        return Some(hit.clone());
+    }
+    // 需要带日期名，旁路目录里是原始 uuid.png
+    if let Some(hit) = available.iter().find(|k| {
+        let (ks, ke) = split_stem_ext(k);
+        ke.eq_ignore_ascii_case(&ext) && stem.starts_with(&format!("{ks}_"))
+    }) {
+        return Some(hit.clone());
+    }
+    None
+}
+
+/// 用 sidecar / zip 已读到的文件，按大小写或「同名加日期」补齐 HTML 里需要的 key。
+/// 返回仍然缺失的文件名。
+pub fn fill_missing_media_keys(
+    needed: &[String],
+    media: &mut HashMap<String, Vec<u8>>,
+) -> Vec<String> {
+    let available: Vec<String> = media.keys().cloned().collect();
+    let mut still_missing = Vec::new();
+    for key in needed {
+        if media.contains_key(key) || media_file_exists(key) {
+            continue;
+        }
+        if let Some(alias) = find_media_alias(key, &available) {
+            if let Some(bytes) = media.get(&alias).cloned() {
+                media.insert(key.clone(), bytes);
+                continue;
+            }
+        }
+        still_missing.push(key.clone());
+    }
+    still_missing
+}
+
+pub fn describe_sidecar_candidates(tbook_path: &Path) -> String {
+    import_media_dir_candidates(tbook_path)
+        .into_iter()
+        .map(|p| {
+            let mark = if p.is_dir() { "存在" } else { "未找到" };
+            format!("{mark}: {}", p.to_string_lossy())
+        })
+        .collect::<Vec<_>>()
+        .join("；")
 }
 
 pub fn install_media_files(files: &HashMap<String, Vec<u8>>) -> Result<(), String> {
@@ -492,15 +622,55 @@ pub fn export_note_media(tbook_path: &Path, keys: &[String]) -> Result<HashMap<S
 
 pub fn import_media_dir_candidates(tbook_path: &Path) -> Vec<PathBuf> {
     let parent = tbook_path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = tbook_path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy();
-    let mut dirs = vec![parent.join(format!("{stem}.media"))];
-    let plain = parent.join(stem.as_ref());
-    if plain.join("media_manifest.json").is_file() {
-        dirs.push(plain);
+    let stem = scrub_file_label(
+        &tbook_path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy(),
+    );
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let push_unique = |dirs: &mut Vec<PathBuf>, p: PathBuf| {
+        if !dirs.iter().any(|x| x == &p) {
+            dirs.push(p);
+        }
+    };
+
+    push_unique(&mut dirs, parent.join(format!("{stem}.media")));
+
+    let mut sibling_media_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(parent) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let scrubbed = scrub_file_label(&name);
+            if scrubbed.ends_with(".media") {
+                sibling_media_dirs.push(path.clone());
+                let dir_stem = scrubbed.trim_end_matches(".media");
+                if labels_match(dir_stem, &stem) {
+                    push_unique(&mut dirs, path);
+                }
+            } else if labels_match(&scrubbed, &stem)
+                && path.join("media_manifest.json").is_file()
+            {
+                push_unique(&mut dirs, path);
+            }
+        }
     }
+
+    let plain = parent.join(&stem);
+    if plain.join("media_manifest.json").is_file() {
+        push_unique(&mut dirs, plain);
+    }
+
+    // Mac 传到 Windows 后，若中文名比对失败，同目录只有一个 `.media` 文件夹时也采用
+    let any_existing = dirs.iter().any(|d| d.is_dir());
+    if !any_existing && sibling_media_dirs.len() == 1 {
+        push_unique(&mut dirs, sibling_media_dirs[0].clone());
+    }
+
     dirs
 }
 
@@ -633,5 +803,67 @@ mod tests {
         let name = place_export_file(&dir, "pic.png", &src, Utc::now()).unwrap();
         assert_eq!(name, "pic.png");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_sidecar_next_to_chinese_tbook_name() {
+        let root = std::env::temp_dir().join(format!("nb-sidecar-{}", Uuid::new_v4()));
+        let media_dir = root.join("我的笔记1027.media");
+        fs::create_dir_all(&media_dir).unwrap();
+        fs::write(media_dir.join("abc.png"), b"img").unwrap();
+        fs::write(
+            media_dir.join("media_manifest.json"),
+            r#"{"version":"1.2.0","files":["abc.png"]}"#,
+        )
+        .unwrap();
+        let tbook = root.join("我的笔记1027.tbook");
+        fs::write(&tbook, b"dummy").unwrap();
+        let candidates = import_media_dir_candidates(&tbook);
+        assert!(
+            candidates.iter().any(|p| p.is_dir() && p.ends_with("我的笔记1027.media")),
+            "{candidates:?}"
+        );
+        let files = read_sidecar_media(&tbook).unwrap();
+        assert_eq!(files.get("abc.png").map(|b| b.as_slice()), Some(b"img".as_slice()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fills_missing_key_from_dated_sidecar_name() {
+        let mut media = HashMap::new();
+        media.insert(
+            "pic_20251027_120000.png".to_string(),
+            b"bytes".to_vec(),
+        );
+        let missing = fill_missing_media_keys(
+            &["pic.png".to_string()],
+            &mut media,
+        );
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(media.get("pic.png").map(|b| b.as_slice()), Some(b"bytes".as_slice()));
+    }
+
+    #[test]
+    fn fills_missing_key_case_insensitively() {
+        let mut media = HashMap::new();
+        media.insert("Photo.PNG".to_string(), b"x".to_vec());
+        let missing = fill_missing_media_keys(&["photo.png".to_string()], &mut media);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(media.contains_key("photo.png"));
+    }
+
+    #[test]
+    fn uses_lone_media_folder_when_name_has_invisible_chars() {
+        let root = std::env::temp_dir().join(format!("nb-sidecar-zw-{}", Uuid::new_v4()));
+        // 文件夹名带零宽字符，与 tbook stem 不完全一致
+        let weird = format!("笔记{}\u{200b}.media", "测");
+        let media_dir = root.join(&weird);
+        fs::create_dir_all(&media_dir).unwrap();
+        fs::write(media_dir.join("a.jpg"), b"j").unwrap();
+        let tbook = root.join("笔记测.tbook");
+        fs::write(&tbook, b"dummy").unwrap();
+        let files = read_sidecar_media(&tbook).unwrap();
+        assert_eq!(files.get("a.jpg").map(|b| b.as_slice()), Some(b"j".as_slice()));
+        let _ = fs::remove_dir_all(&root);
     }
 }

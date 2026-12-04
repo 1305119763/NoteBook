@@ -1668,10 +1668,19 @@ pub(crate) fn collect_payload_media_keys(payload: &TbookPayload) -> Vec<String> 
 }
 
 pub(crate) fn apply_media_renames(payload: &mut TbookPayload, renames: &HashMap<String, String>) {
+    if renames.is_empty() {
+        return;
+    }
     for note in &mut payload.notes {
         if let Some(html) = note.content_html.as_mut() {
             *html = crate::media::canonicalize_media_html(html, renames);
         }
+    }
+    for entry in &mut payload.entries {
+        entry.body = crate::media::canonicalize_media_html(&entry.body, renames);
+    }
+    for rev in &mut payload.revisions {
+        rev.content_html = crate::media::canonicalize_media_html(&rev.content_html, renames);
     }
 }
 
@@ -1692,13 +1701,21 @@ pub(crate) fn plan_import(data: &[u8]) -> Result<ImportPlan, String> {
         let name = file.name().replace('\\', "/");
         if name == "data.json" {
             std::io::Read::read_to_end(&mut file, &mut json_bytes).map_err(|e| e.to_string())?;
-        } else if let Some(key) = name.strip_prefix("media/") {
+        } else if let Some(rest) = name
+            .strip_prefix("media/")
+            .or_else(|| name.strip_prefix("Media/"))
+        {
+            // 只取文件名，避免 zip 里出现 media/subdir/a.png 导致匹配失败
+            let key = std::path::Path::new(rest)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(rest);
             if !crate::media::safe_media_name(key) {
                 continue;
             }
             let mut buf = Vec::new();
             std::io::Read::read_to_end(&mut file, &mut buf).map_err(|e| e.to_string())?;
-            media.insert(key.to_string(), buf);
+            media.entry(key.to_string()).or_insert(buf);
         }
     }
     if json_bytes.is_empty() {
