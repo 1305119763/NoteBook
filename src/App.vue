@@ -10,6 +10,8 @@ import {
 } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { LogicalPosition } from "@tauri-apps/api/dpi";
 import { ask, confirm, message, open, save } from "@tauri-apps/plugin-dialog";
 import AppBrand from "./components/AppBrand.vue";
 import SettingsDialog, { type AppSettings } from "./components/SettingsDialog.vue";
@@ -44,6 +46,8 @@ const settings = ref<AppSettings>({
   skin: "blue",
   nickname: "",
   useDefaultNames: false,
+  closeBehavior: "minimize",
+  startupNoteId: "",
 });
 const settingsPath = ref("");
 const settingsOpen = ref(false);
@@ -61,6 +65,7 @@ watch(
   { immediate: true },
 );
 let unlistenMenu: UnlistenFn | null = null;
+let unlistenToolboxSaved: UnlistenFn | null = null;
 let themeMedia: MediaQueryList | null = null;
 
 function openSettings(focus: "general" | "about" = "general") {
@@ -104,7 +109,27 @@ const selectedNoteId = ref<string | null>(null);
 const searchQuery = ref("");
 const searchInputRef = ref<HTMLInputElement | null>(null);
 
-const listSortMode = ref<ListSortMode>("updated_desc");
+const LIST_SORT_KEY = "notebook.listSortMode";
+const LIST_SORT_MODES: ListSortMode[] = ["updated_desc", "updated_asc", "title_asc", "title_desc", "custom"];
+
+function readStoredSortMode(): ListSortMode {
+  try {
+    const raw = localStorage.getItem(LIST_SORT_KEY) as ListSortMode | null;
+    if (raw && LIST_SORT_MODES.includes(raw)) return raw;
+  } catch {
+    /* ignore */
+  }
+  return "updated_desc";
+}
+
+const listSortMode = ref<ListSortMode>(readStoredSortMode());
+watch(listSortMode, (mode) => {
+  try {
+    localStorage.setItem(LIST_SORT_KEY, mode);
+  } catch {
+    /* ignore */
+  }
+});
 const listFilterOnlyWithText = ref(false);
 const listFilterOpen = ref(false);
 const listFilterRootRef = ref<HTMLElement | null>(null);
@@ -130,6 +155,95 @@ function writeStoredBool(key: string, value: boolean) {
 
 const navCollapsed = ref(readStoredBool(NAV_COLLAPSED_KEY));
 const listCollapsed = ref(readStoredBool(LIST_COLLAPSED_KEY));
+
+/** 左侧导航 / 笔记列表栏宽度：可拖拽调整并持久化 */
+const NAV_WIDTH_KEY = "notebook.navWidth";
+const LIST_WIDTH_KEY = "notebook.listWidth";
+const NAV_WIDTH_DEFAULT = 268;
+const LIST_WIDTH_DEFAULT = 340;
+const NAV_WIDTH_MIN = 200;
+const NAV_WIDTH_MAX = 420;
+const LIST_WIDTH_MIN = 260;
+const LIST_WIDTH_MAX = 560;
+/** 编辑区保底宽度，避免两栏把正文挤没 */
+const EDITOR_MIN_WIDTH = 320;
+
+function readStoredWidth(key: string, def: number, min: number, max: number): number {
+  try {
+    const n = Number(localStorage.getItem(key));
+    if (Number.isFinite(n) && n > 0) return Math.max(min, Math.min(max, Math.round(n)));
+  } catch {
+    /* ignore */
+  }
+  return def;
+}
+
+const navWidth = ref(readStoredWidth(NAV_WIDTH_KEY, NAV_WIDTH_DEFAULT, NAV_WIDTH_MIN, NAV_WIDTH_MAX));
+const listWidth = ref(readStoredWidth(LIST_WIDTH_KEY, LIST_WIDTH_DEFAULT, LIST_WIDTH_MIN, LIST_WIDTH_MAX));
+const colResizing = ref<"nav" | "list" | null>(null);
+
+function clampColWidth(kind: "nav" | "list", value: number): number {
+  const min = kind === "nav" ? NAV_WIDTH_MIN : LIST_WIDTH_MIN;
+  const max = kind === "nav" ? NAV_WIDTH_MAX : LIST_WIDTH_MAX;
+  const other = kind === "nav" ? listWidth.value : navWidth.value;
+  const room = Math.max(min, window.innerWidth - other - EDITOR_MIN_WIDTH);
+  return Math.max(min, Math.min(max, room, Math.round(value)));
+}
+
+function persistColWidth(kind: "nav" | "list") {
+  try {
+    localStorage.setItem(
+      kind === "nav" ? NAV_WIDTH_KEY : LIST_WIDTH_KEY,
+      String(kind === "nav" ? navWidth.value : listWidth.value),
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+function onSplitterPointerDown(e: PointerEvent, kind: "nav" | "list") {
+  if (e.button !== 0) return;
+  if (e.target instanceof Element && e.target.closest(".col-splitter-btn")) return;
+  if (kind === "nav" && navCollapsed.value) return;
+  if (kind === "list" && listCollapsed.value) return;
+  e.preventDefault();
+  const el = e.currentTarget as HTMLElement;
+  try {
+    el.setPointerCapture(e.pointerId);
+  } catch {
+    /* ignore */
+  }
+  const startX = e.clientX;
+  const startW = kind === "nav" ? navWidth.value : listWidth.value;
+  colResizing.value = kind;
+  const move = (ev: PointerEvent) => {
+    const w = clampColWidth(kind, startW + ev.clientX - startX);
+    if (kind === "nav") navWidth.value = w;
+    else listWidth.value = w;
+  };
+  const up = () => {
+    el.removeEventListener("pointermove", move);
+    el.removeEventListener("pointerup", up);
+    el.removeEventListener("pointercancel", up);
+    colResizing.value = null;
+    persistColWidth(kind);
+  };
+  el.addEventListener("pointermove", move);
+  el.addEventListener("pointerup", up);
+  el.addEventListener("pointercancel", up);
+}
+
+function resetColWidth(kind: "nav" | "list", e?: MouseEvent) {
+  if (e?.target instanceof Element && e.target.closest(".col-splitter-btn")) return;
+  if (kind === "nav") navWidth.value = NAV_WIDTH_DEFAULT;
+  else listWidth.value = LIST_WIDTH_DEFAULT;
+  persistColWidth(kind);
+}
+
+function clampColsToWindow() {
+  navWidth.value = clampColWidth("nav", navWidth.value);
+  listWidth.value = clampColWidth("list", listWidth.value);
+}
 
 function toggleNavCollapsed() {
   navCollapsed.value = !navCollapsed.value;
@@ -183,6 +297,38 @@ function readPresentMax() {
 
 const historyOpen = ref(false);
 const presentOpen = ref(false);
+
+/** 打开独立的 MD 小工具箱窗口；已存在则聚焦 */
+async function openToolboxWindow() {
+  try {
+    const existing = await WebviewWindow.getByLabel("md-toolbox");
+    if (existing) {
+      await existing.show();
+      await existing.unminimize();
+      await existing.setFocus();
+      return;
+    }
+    const folderId = selectedFolderId.value ?? folders.value[0]?.id ?? "";
+    const win = new WebviewWindow("md-toolbox", {
+      url: `index.html?window=toolbox&folderId=${encodeURIComponent(folderId)}`,
+      title: "MD 小工具箱",
+      width: 1000,
+      height: 720,
+      minWidth: 640,
+      minHeight: 480,
+      center: true,
+      resizable: true,
+      titleBarStyle: "overlay",
+      hiddenTitle: true,
+      trafficLightPosition: new LogicalPosition(14, 12),
+    });
+    void win.once("tauri://error", (e) => {
+      showError(`打开小工具箱窗口失败：${String(e.payload)}`);
+    });
+  } catch (e) {
+    showError(e);
+  }
+}
 const presentMaxEditors = ref(readPresentMax());
 const presentSession = ref<PresentSession | null>(null);
 let presentPushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -533,9 +679,8 @@ const displayedNotes = computed(() => {
     out = out.filter((n) => (n.bodyTextUnits ?? 0) > 0);
   }
 
-  const preserveFolderOrder = sidebarNav.value === "folder" && !q;
-  const preserveAllNotesOrder = sidebarNav.value === "all" && !q;
-  const ordered = preserveFolderOrder || preserveAllNotesOrder ? out : sortNotesByMode(out, listSortMode.value);
+  // 排序规则始终生效；「自定义（拖动）」保持后端手动顺序，置顶笔记始终在最上方
+  const ordered = sortNotesByMode(out, listSortMode.value);
   return liftPinned(ordered);
 });
 
@@ -594,6 +739,11 @@ const showNoteFolderTag = computed(
     !!searchQuery.value.trim(),
 );
 
+/** 设置里「启动时打开」的候选笔记，按最近更新排列 */
+const settingsNoteOptions = computed(() =>
+  sortNotesByMode(allNotes.value, "updated_desc").map((n) => ({ id: n.id, title: n.title })),
+);
+
 function noteById(noteId: string) {
   return allNotes.value.find((n) => n.id === noteId) ?? notes.value.find((n) => n.id === noteId) ?? null;
 }
@@ -625,6 +775,13 @@ const FOLDER_DOT_COLORS = ["#3b82f6", "#64748b", "#ec4899", "#f59e0b", "#10b981"
 
 function folderDotColor(folder: FolderRow, index: number): string {
   return folder.color || FOLDER_DOT_COLORS[index % FOLDER_DOT_COLORS.length] || "#3b82f6";
+}
+
+/** 笔记预览里的文件夹标签颜色，与左侧文件夹圆点一致 */
+function folderColorForNote(folderId: string): string {
+  const index = folders.value.findIndex((f) => f.id === folderId);
+  const folder = index >= 0 ? folders.value[index] : undefined;
+  return folder ? folderDotColor(folder, index) : "#3b82f6";
 }
 
 const colorPick = ref<{ id: string; x: number; y: number } | null>(null);
@@ -1140,27 +1297,52 @@ async function reloadAll() {
 }
 
 function onGlobalMousedownFilter(e: MouseEvent) {
-  if (colorPick.value && e.target instanceof Element && !e.target.closest(".folder-color-pop, .folder-dot")) {
-    colorPick.value = null;
-  }
   if (!listFilterOpen.value) return;
   const root = listFilterRootRef.value;
   if (root && e.target instanceof Node && root.contains(e.target)) return;
   listFilterOpen.value = false;
 }
 
+/** 启动时进入编辑态：优先打开设置指定的笔记，否则打开最近编辑的笔记 */
+function findStartupNote(): NoteRow | null {
+  const id = settings.value.startupNoteId?.trim();
+  if (id) {
+    const specified = allNotes.value.find((n) => n.id === id);
+    if (specified) return specified;
+  }
+  const byUpdated = [...allNotes.value].sort(
+    (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
+  );
+  return byUpdated[0] ?? null;
+}
+
 onMounted(() => {
-  reloadAll();
-  themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
-  themeMedia.addEventListener("change", onSystemTheme);
-  void invoke<{ settings: AppSettings; path: string }>("get_settings")
-    .then((file) => {
+  void (async () => {
+    try {
+      const file = await invoke<{ settings: AppSettings; path: string }>("get_settings");
       settings.value = file.settings;
       settingsPath.value = file.path;
-    })
-    .catch(() => {});
+    } catch {
+      /* 设置读取失败时使用默认值 */
+    }
+    await reloadAll();
+    if (!selectedNoteId.value) {
+      const target = findStartupNote();
+      if (target) await openNoteFromCtx(target.id);
+    }
+  })();
+  themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
+  themeMedia.addEventListener("change", onSystemTheme);
   void listen<string>("nb-menu", (event) => onMenuAction(event.payload)).then((stop) => {
     unlistenMenu = stop;
+  });
+  void listen<{ noteId: string; folderId: string }>("md-toolbox-saved", (event) => {
+    void (async () => {
+      await reloadAll();
+      await openNoteFromCtx(event.payload.noteId);
+    })();
+  }).then((stop) => {
+    unlistenToolboxSaved = stop;
   });
   void invoke<PresentSession | null>("present_status")
     .then((status) => {
@@ -1173,6 +1355,7 @@ onMounted(() => {
     .catch(() => {});
   window.addEventListener("keydown", onGlobalKeydown);
   document.addEventListener("mousedown", onGlobalMousedownFilter, true);
+  window.addEventListener("resize", clampColsToWindow);
 });
 
 function onSystemTheme() {
@@ -1183,8 +1366,11 @@ onUnmounted(() => {
   themeMedia?.removeEventListener("change", onSystemTheme);
   unlistenMenu?.();
   unlistenMenu = null;
+  unlistenToolboxSaved?.();
+  unlistenToolboxSaved = null;
   void stopPresent();
   document.removeEventListener("mousedown", onGlobalMousedownFilter, true);
+  window.removeEventListener("resize", clampColsToWindow);
   detachContextMenuListeners();
   if (editorIgnoreTimer) {
     clearTimeout(editorIgnoreTimer);
@@ -1196,6 +1382,11 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     searchInputRef.value?.focus();
+  }
+  if (e.key === "Escape" && colorPick.value) {
+    e.preventDefault();
+    colorPick.value = null;
+    return;
   }
   if (
     e.key === "Escape" &&
@@ -1527,7 +1718,7 @@ const ptrDragNote = computed(() => {
 const noteListSlots = computed((): NoteListSlot[] => {
   const full = displayedNotes.value;
   const dragId = ptrDragNoteId.value;
-  if (!dragId || !noteDraggable.value) {
+  if (!dragId || !noteDraggable.value || listSortMode.value !== "custom") {
     return full.map((note) => ({ kind: "note" as const, note }));
   }
   const base = full.filter((n) => n.id !== dragId);
@@ -1672,6 +1863,10 @@ async function commitPointerListReorder(noteId: string) {
   const base = full.filter((n) => n.id !== noteId);
   const slot = Math.min(Math.max(ptrInsertSlot.value, 0), base.length);
   if (slot === from) return;
+  if (listSortMode.value !== "custom") {
+    showError("当前按规则排序，不支持拖动排序；在排序菜单选择「自定义（拖动）」后即可拖动。");
+    return;
+  }
 
   if (slot < base.length) {
     await reorderNoteDrop(noteId, base[slot]!.id, true);
@@ -1805,7 +2000,7 @@ async function reorderNoteAppend(noteId: string) {
     class="app-root"
     :data-theme="resolvedTheme"
     :data-skin="settings.skin"
-    :class="{ 'note-pointer-dragging': ptrDragNoteId || ptrDragFolderId }"
+    :class="{ 'note-pointer-dragging': ptrDragNoteId || ptrDragFolderId, 'col-resize-active': colResizing }"
   >
     <div
       class="app-columns"
@@ -1813,7 +2008,9 @@ async function reorderNoteAppend(noteId: string) {
         'nav-collapsed': navCollapsed,
         'list-collapsed': listCollapsed,
         'editor-focus-mode': editorFocusMode,
+        'col-resizing': colResizing,
       }"
+      :style="{ '--col-nav-w': navWidth + 'px', '--col-list-w': listWidth + 'px' }"
     >
     <div class="col-shell col-shell--nav">
     <aside class="col-nav">
@@ -1939,7 +2136,13 @@ async function reorderNoteAppend(noteId: string) {
     </aside>
     </div>
 
-    <div class="col-splitter col-splitter--nav">
+    <div
+      class="col-splitter col-splitter--nav"
+      :class="{ 'col-splitter--resizable': !navCollapsed, 'col-splitter--dragging': colResizing === 'nav' }"
+      title="拖动调整导航栏宽度，双击恢复默认"
+      @pointerdown="onSplitterPointerDown($event, 'nav')"
+      @dblclick="resetColWidth('nav', $event)"
+    >
       <button
         type="button"
         class="col-splitter-btn"
@@ -2056,9 +2259,11 @@ async function reorderNoteAppend(noteId: string) {
                 <span class="note-title">{{ slot.note.title }}</span>
               </div>
               <p class="note-preview">
-                <span v-if="showNoteFolderTag" class="folder-tag">{{
-                  folderLabelForNote(slot.note.folderId)
-                }}</span>
+                <span
+                  v-if="showNoteFolderTag"
+                  class="folder-tag"
+                  :style="{ '--folder-color': folderColorForNote(slot.note.folderId) }"
+                >{{ folderLabelForNote(slot.note.folderId) }}</span>
                 {{ slot.note.preview || "暂无预览" }}
               </p>
             </div>
@@ -2131,7 +2336,13 @@ async function reorderNoteAppend(noteId: string) {
     </section>
     </div>
 
-    <div class="col-splitter col-splitter--list">
+    <div
+      class="col-splitter col-splitter--list"
+      :class="{ 'col-splitter--resizable': !listCollapsed, 'col-splitter--dragging': colResizing === 'list' }"
+      title="拖动调整笔记列表宽度，双击恢复默认"
+      @pointerdown="onSplitterPointerDown($event, 'list')"
+      @dblclick="resetColWidth('list', $event)"
+    >
       <button
         type="button"
         class="col-splitter-btn"
@@ -2164,6 +2375,18 @@ async function reorderNoteAppend(noteId: string) {
             @input="onNoteTitleInput"
           />
           <div class="main-title-actions">
+          <button
+            type="button"
+            class="main-title-focus"
+            title="小工具箱（Markdown 查看 / 实时编辑预览）"
+            aria-label="小工具箱"
+            @click="openToolboxWindow"
+          >
+            <svg width="20" height="20" viewBox="0 0 208 128" fill="none" aria-hidden="true">
+              <rect x="5" y="5" width="198" height="118" rx="10" stroke="currentColor" stroke-width="10" />
+              <path fill="currentColor" d="M30 98V30h20l20 25 20-25h20v68H90V59L70 84 50 59v39zm125 0-30-33h20V30h20v35h20z" />
+            </svg>
+          </button>
           <button
             type="button"
             class="main-title-focus"
@@ -2232,7 +2455,23 @@ async function reorderNoteAppend(noteId: string) {
           </button>
           </div>
         </div>
-        <div v-else class="main-title-placeholder">选择一条笔记开始编辑</div>
+        <div v-else class="main-title-row main-title-row--empty">
+          <div class="main-title-placeholder">选择一条笔记开始编辑</div>
+          <div class="main-title-actions">
+            <button
+              type="button"
+              class="main-title-focus"
+              title="小工具箱（Markdown 查看 / 实时编辑预览）"
+              aria-label="小工具箱"
+              @click="openToolboxWindow"
+            >
+              <svg width="20" height="20" viewBox="0 0 208 128" fill="none" aria-hidden="true">
+                <rect x="5" y="5" width="198" height="118" rx="10" stroke="currentColor" stroke-width="10" />
+                <path fill="currentColor" d="M30 98V30h20l20 25 20-25h20v68H90V59L70 84 50 59v39zm125 0-30-33h20V30h20v35h20z" />
+              </svg>
+            </button>
+          </div>
+        </div>
       </header>
       <div class="editor-shell" :class="{ 'editor-shell--trash': sidebarNav === 'trash' }">
         <NoteRichEditor
@@ -2261,24 +2500,32 @@ async function reorderNoteAppend(noteId: string) {
       :settings="settings"
       :path="settingsPath"
       :focus="settingsFocus"
+      :notes="settingsNoteOptions"
       @close="settingsOpen = false"
       @save="saveAppSettings"
     />
     <Teleport to="body">
       <div
         v-if="colorPick"
-        class="folder-color-pop"
-        :style="{ left: colorPick.x + 'px', top: colorPick.y + 'px' }"
+        class="folder-color-layer"
+        @mousedown.self="colorPick = null"
+        @click.self="colorPick = null"
+        @contextmenu.prevent="colorPick = null"
       >
-        <button
-          v-for="color in FOLDER_DOT_COLORS"
-          :key="color"
-          type="button"
-          class="folder-color-swatch"
-          :style="{ background: color }"
-          :aria-label="color"
-          @click="chooseFolderColor(color)"
-        />
+        <div
+          class="folder-color-pop"
+          :style="{ left: colorPick.x + 'px', top: colorPick.y + 'px' }"
+        >
+          <button
+            v-for="color in FOLDER_DOT_COLORS"
+            :key="color"
+            type="button"
+            class="folder-color-swatch"
+            :style="{ background: color }"
+            :aria-label="color"
+            @click="chooseFolderColor(color)"
+          />
+        </div>
       </div>
       <div
         v-if="ptrDragFolderId"
@@ -2541,6 +2788,39 @@ async function reorderNoteAppend(noteId: string) {
 .col-splitter--list {
   margin-left: -7px;
   margin-right: -7px;
+}
+
+/* 拖拽调宽：悬停显示导引线，拖动时高亮并禁用宽度过渡动画 */
+.col-splitter--resizable {
+  cursor: col-resize;
+}
+
+.col-splitter--resizable::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background 0.15s ease;
+  pointer-events: none;
+}
+
+.col-splitter--resizable:hover::before,
+.col-splitter--dragging::before {
+  background: var(--accent);
+  opacity: 0.45;
+}
+
+.app-columns.col-resizing .col-shell {
+  transition: none;
+}
+
+.app-root.col-resize-active {
+  cursor: col-resize;
+  user-select: none;
 }
 
 .col-splitter-btn {
@@ -3331,6 +3611,8 @@ async function reorderNoteAppend(noteId: string) {
   border-radius: 6px;
   background: var(--accent-soft);
   color: var(--accent-strong);
+  background: color-mix(in srgb, var(--folder-color, var(--accent)) 14%, var(--surface, #fff));
+  color: color-mix(in srgb, var(--folder-color, var(--accent)) 78%, var(--text, #111827));
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.02em;
@@ -3463,6 +3745,13 @@ async function reorderNoteAppend(noteId: string) {
   background: var(--bg, #fff);
   border: 1px solid var(--line, #e5e7eb);
   box-shadow: 0 12px 30px rgba(15, 23, 42, 0.16);
+}
+
+/* 透明遮罩：点击色板以外任意区域只关闭弹层，不会误触下层按钮 */
+.folder-color-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
 }
 .folder-color-swatch {
   width: 22px;
@@ -3943,101 +4232,5 @@ async function reorderNoteAppend(noteId: string) {
   font-size: inherit;
   color: var(--ctx-muted);
   cursor: default;
-}
-</style>
-
-<style>
-html {
-  margin: 0;
-  min-height: 100%;
-  height: 100%;
-  color-scheme: light;
-  --font: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  font-family: var(--font);
-  --bg-side: #f5f7fa;
-  --bg-middle: #e8eef6;
-  --bg: #ffffff;
-  --line: #e5e7eb;
-  --text: #111827;
-  --muted: #6b7280;
-  --accent: #2563eb;
-  --accent-soft: #dbeafe;
-  --accent-strong: #1d4ed8;
-  --accent-sidebar-active: #e8f1fe;
-  --card: #ffffff;
-  --card-hover: #f8fafc;
-  --card-active: #ffffff;
-  --card-line: #d5deea;
-  --field: #ffffff;
-  --field-line: #c5d0e0;
-  --paper: #fafbfc;
-  --toolbar: #ffffff;
-  --chip: #f0f2f5;
-  --chip-hover: #e4e6ea;
-  --chip-text: #1f2937;
-  --wash: rgba(15, 23, 42, 0.05);
-  --surface: #ffffff;
-  --surface-text: #111827;
-  --surface-muted: #6b7280;
-  --code-bg: #f3f4f6;
-  --quote: #4b5563;
-  --quote-bar: #c5cad3;
-  background: var(--bg-side);
-}
-html[data-theme="dark"] {
-  color-scheme: dark;
-  --bg-side: #0e1420;
-  --bg-middle: #121926;
-  --bg: #171f2e;
-  --line: #2a3548;
-  --text: #e8eef7;
-  --muted: #9aa8bd;
-  --accent-soft: #1e3a5f;
-  --accent-sidebar-active: #1a2c4d;
-  --card: #1c2636;
-  --card-hover: #243044;
-  --card-active: #1d2d48;
-  --card-line: #334158;
-  --field: #1a2433;
-  --field-line: #3a4a62;
-  --paper: #171f2e;
-  --toolbar: #141c2b;
-  --chip: #243044;
-  --chip-hover: #2d3c54;
-  --chip-text: #e8eef7;
-  --wash: rgba(255, 255, 255, 0.06);
-  --surface: #1c2636;
-  --surface-text: #e8eef7;
-  --surface-muted: #9aa8bd;
-  --code-bg: #243044;
-  --quote: #c5d0e0;
-  --quote-bar: #4b5d78;
-}
-html[data-skin="green"] { --accent: #059669; --accent-strong: #047857; --accent-soft: #d1fae5; --accent-sidebar-active: #ecfdf5; }
-html[data-skin="violet"] { --accent: #7c3aed; --accent-strong: #6d28d9; --accent-soft: #ede9fe; --accent-sidebar-active: #f5f3ff; }
-html[data-skin="amber"] { --accent: #d97706; --accent-strong: #b45309; --accent-soft: #fef3c7; --accent-sidebar-active: #fffbeb; }
-html[data-skin="slate"] { --accent: #475569; --accent-strong: #334155; --accent-soft: #e2e8f0; --accent-sidebar-active: #f1f5f9; }
-html[data-theme="dark"][data-skin="blue"] { --accent-soft: #16325c; --accent-sidebar-active: #1a3058; }
-html[data-theme="dark"][data-skin="green"] { --accent: #34d399; --accent-strong: #6ee7b7; --accent-soft: #064e3b; --accent-sidebar-active: #0b3b2e; }
-html[data-theme="dark"][data-skin="violet"] { --accent: #a78bfa; --accent-strong: #c4b5fd; --accent-soft: #3b2670; --accent-sidebar-active: #2e1b55; }
-html[data-theme="dark"][data-skin="amber"] { --accent: #fbbf24; --accent-strong: #fcd34d; --accent-soft: #5c3b10; --accent-sidebar-active: #4a2e0c; }
-html[data-theme="dark"][data-skin="slate"] { --accent: #cbd5e1; --accent-strong: #e2e8f0; --accent-soft: #334155; --accent-sidebar-active: #1e293b; }
-
-body {
-  margin: 0;
-  min-height: 100%;
-  height: 100%;
-  background: var(--bg-side);
-  color: var(--text);
-}
-
-#app {
-  margin: 0;
-  min-height: 100%;
-  height: 100%;
-  background: var(--bg-side);
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
 }
 </style>

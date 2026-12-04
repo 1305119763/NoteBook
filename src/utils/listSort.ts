@@ -21,6 +21,9 @@ export function sortNotesByMode(notes: NoteRow[], mode: ListSortMode): NoteRow[]
     case "title_desc":
       copy.sort((a, b) => b.title.localeCompare(a.title, "zh-CN"));
       break;
+    case "custom":
+      // 自定义（拖动）排序：保持后端保存的手动顺序
+      break;
     default:
       break;
   }

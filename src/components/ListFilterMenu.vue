@@ -19,6 +19,7 @@ const sortOptions: { value: ListSortMode; label: string }[] = [
   { value: "updated_asc", label: "最早更新" },
   { value: "title_asc", label: "标题 A → Z" },
   { value: "title_desc", label: "标题 Z → A" },
+  { value: "custom", label: "自定义（拖动）" },
 ];
 
 function pickSort(mode: ListSortMode) {
@@ -76,7 +77,7 @@ function pickSort(mode: ListSortMode) {
           <span>仅显示有正文字数的笔记</span>
         </label>
         <p class="lfm-hint">
-          在「全部笔记」或文件夹内，按住笔记左侧握把拖动排序，松手后保存；拖到左侧文件夹可移动笔记。开启「仅显示有正文字数」时不支持排序。
+          默认按最近更新排序，置顶笔记始终在最上方。选「自定义（拖动）」后，可在「全部笔记」或文件夹内按住笔记左侧握把拖动排序；任何排序下都可把笔记拖到左侧文件夹移动。开启「仅显示有正文字数」时不支持拖动。
         </p>
       </div>
     </Transition>

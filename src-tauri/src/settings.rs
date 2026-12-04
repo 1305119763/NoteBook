@@ -9,6 +9,16 @@ pub struct AppSettings {
     pub skin: String,
     pub nickname: String,
     pub use_default_names: bool,
+    /// 关闭主窗口时：minimize=最小化到托盘（默认），quit=直接退出
+    #[serde(default = "default_close_behavior")]
+    pub close_behavior: String,
+    /// 启动时默认打开的笔记 id；空字符串表示打开最近编辑的笔记
+    #[serde(default)]
+    pub startup_note_id: String,
+}
+
+fn default_close_behavior() -> String {
+    "minimize".into()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -25,6 +35,8 @@ impl Default for AppSettings {
             skin: "blue".into(),
             nickname: String::new(),
             use_default_names: false,
+            close_behavior: default_close_behavior(),
+            startup_note_id: String::new(),
         }
     }
 }
@@ -69,6 +81,11 @@ pub fn save(settings: AppSettings) -> Result<SettingsFile, String> {
         skin,
         nickname: settings.nickname.trim().chars().take(24).collect(),
         use_default_names: settings.use_default_names,
+        close_behavior: match settings.close_behavior.as_str() {
+            "quit" => "quit".into(),
+            _ => "minimize".into(),
+        },
+        startup_note_id: settings.startup_note_id.trim().to_string(),
     };
     let text = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
     fs::write(&path, text).map_err(|e| e.to_string())?;

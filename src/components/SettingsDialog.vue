@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { watch, ref } from "vue";
+import { watch, ref, computed } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 export type AppSettings = {
@@ -7,6 +7,10 @@ export type AppSettings = {
   skin: "blue" | "green" | "violet" | "amber" | "slate";
   nickname: string;
   useDefaultNames: boolean;
+  /** 关闭主窗口时：minimize=最小化到托盘（默认），quit=直接退出 */
+  closeBehavior: "minimize" | "quit";
+  /** 启动时打开的笔记 id；空字符串表示最近编辑的笔记 */
+  startupNoteId: string;
 };
 
 const props = defineProps<{
@@ -14,6 +18,7 @@ const props = defineProps<{
   settings: AppSettings;
   path: string;
   focus: "general" | "about";
+  notes: { id: string; title: string }[];
 }>();
 
 const emit = defineEmits<{
@@ -50,6 +55,13 @@ function commit() {
 function openLink(url: string) {
   void openUrl(url).catch(() => window.open(url));
 }
+
+/** 指定的启动笔记已被删除时，给出可见的回退提示 */
+const startupNoteMissing = computed(
+  () =>
+    !!draft.value.startupNoteId &&
+    !props.notes.some((n) => n.id === draft.value.startupNoteId),
+);
 </script>
 
 <template>
@@ -62,6 +74,25 @@ function openLink(url: string) {
           <button type="button" class="set-x" aria-label="关闭" @click="emit('close')">×</button>
         </header>
         <div class="set-body">
+          <section>
+            <h3>通用</h3>
+            <div class="set-row">
+              <span>关闭主窗口时</span>
+              <div class="set-seg">
+                <button type="button" :class="{ on: draft.closeBehavior === 'minimize' }" @click="draft.closeBehavior = 'minimize'">最小化到托盘</button>
+                <button type="button" :class="{ on: draft.closeBehavior === 'quit' }" @click="draft.closeBehavior = 'quit'">直接退出</button>
+              </div>
+            </div>
+            <label class="set-field">
+              <span>启动时打开</span>
+              <select v-model="draft.startupNoteId" class="set-select">
+                <option value="">最近编辑的笔记（默认）</option>
+                <option v-if="startupNoteMissing" :value="draft.startupNoteId">原指定笔记（已不存在）</option>
+                <option v-for="n in notes" :key="n.id" :value="n.id">{{ n.title || "未命名笔记" }}</option>
+              </select>
+            </label>
+            <p class="set-hint">启动后自动进入所选笔记的编辑态。最小化到托盘后，点击托盘图标（macOS 也可点 Dock 图标）恢复窗口；托盘菜单里的「退出」始终直接退出。</p>
+          </section>
           <section>
             <h3>外观</h3>
             <div class="set-row">
@@ -180,6 +211,15 @@ function openLink(url: string) {
   font: inherit;
   background: var(--field, #fff);
   color: var(--text, #111827);
+}
+.set-select {
+  border: 1px solid var(--line, #e5e7eb);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: inherit;
+  background: var(--field, #fff);
+  color: var(--text, #111827);
+  max-width: 100%;
 }
 .set-seg, .set-skins { display: flex; flex-wrap: wrap; gap: 6px; }
 .set-seg button, .set-skin, .set-ghost, .set-ok {

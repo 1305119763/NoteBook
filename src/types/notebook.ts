@@ -36,4 +36,5 @@ export type ListSortMode =
   | "updated_desc"
   | "updated_asc"
   | "title_asc"
-  | "title_desc";
+  | "title_desc"
+  | "custom";
