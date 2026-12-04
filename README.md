@@ -68,17 +68,7 @@ npm run build:win
 
 ### 应用图标
 
-打包用图标由 **`public/screen.png`** 经 `npm run icons:rebuild` 在本地裁切为正方形、缩放至 1024 后调用 `tauri icon` 生成（中间文件在系统临时目录，不提交仓库）。
-
-**若 macOS 程序坞里图标四角出现「棋盘格」或方形白底**：那是导出 PNG 时把设计软件里表示透明的棋盘格**栅格化进了像素**（假透明），系统会当真颜色画出来。请换成**带 Alpha 通道、四角无杂色**的源图，然后在项目根目录执行：
-
-```bash
-npm run icons:rebuild
-```
-
-该命令会：裁正方形 → `tauri icon` 生成 `src-tauri/icons/*` → 同步 `docs/readme-hero.png`。界面内 logo 直接使用 `public/screen.png`。
-
-`docs/readme-hero.png` 与 `public/screen.png` 一致，由重建脚本覆盖，供 README 配图。
+打包图标由 `public/screen.png` 一键重建：`npm run icons:rebuild`。生成流程与 macOS 程序坞「棋盘格/白底」（假透明）排查见 [docs/ICONS.md](docs/ICONS.md)。
 
 ## 数据存储
 
