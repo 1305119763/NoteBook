@@ -560,10 +560,13 @@ pub fn run() {
         .expect("error while running tauri application")
         .run(|app, event| {
             // macOS：点击 Dock 图标时恢复被隐藏的主窗口
+            #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {
                 if !has_visible_windows {
                     show_main_window(app);
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, &event);
         });
 }
